@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aurora</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #03050b; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  /* 9:16 frame, fit to the window */
+  #out { display: block; height: min(100vh, calc(100vw * 16 / 9)); width: auto; aspect-ratio: 9 / 16;
+         box-shadow: 0 0 80px #0008; }
+  .err { color: #ccc; font: 14px system-ui; }
+</style>
+</head>
+<body>
+<canvas id="out" width="1080" height="1920"></canvas>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+out vec4 fragColor;
+
+uniform vec2  uRes;
+uniform float uTime, uPhase, uWalk, uExposure, uFov;
+uniform float uAct, uRays, uFold, uPink, uRed, uPulse;
+uniform vec3  uAmp, uBase, uAur;
+uniform vec2  uLook;
+uniform vec4  uMeteor;      // az0, el0, progress 0..1, brightness
+uniform vec2  uMeteorDir;
+uniform vec3  uBody, uTop, uHem;
+uniform float uTopMix;
+
+#define PI 3.14159265
+const float RE = 6371.0;                 // earth radius, km
+const vec3 C_GREEN = vec3(0.16, 1.00, 0.42);   // OI 557.7 nm
+const vec3 C_RED   = vec3(1.00, 0.10, 0.17);   // OI 630.0 nm
+const vec3 C_PINK  = vec3(0.95, 0.20, 0.72);   // N2 lower border
+const vec3 SKYAMB  = vec3(0.010, 0.016, 0.032);
+
+// ---------- hash / noise ----------
+float h11(float p){ p = fract(p*.1031); p *= p+33.33; p *= p+p; return fract(p); }
+float h21(vec2 p){ vec3 q = fract(p.xyx*.1031); q += dot(q, q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float h31(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+vec3  h33(vec3 p){ p = fract(p*vec3(.1031,.1030,.0973)); p += dot(p, p.yxz+33.33); return fract((p.xxy+p.yxx)*p.zyx); }
+
+float n1(float x){ float i = floor(x), f = fract(x); f = f*f*(3.-2.*f); return mix(h11(i), h11(i+1.), f); }
+float n2(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(h21(i), h21(i+vec2(1,0)), f.x), mix(h21(i+vec2(0,1)), h21(i+1.), f.x), f.y);
+}
+float fbm1(float x){ return .5*n1(x) + .3*n1(x*2.13+7.3) + .2*n1(x*4.37+1.7); }
+float fbm2(vec2 p){
+  float s = 0., a = .5;
+  mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+  for(int i=0;i<5;i++){ s += a*n2(p); p = m*p + 3.1; a *= .5; }
+  return s/.97;
+}
+
+// ---------- aurora ----------
+// One auroral curtain: a thin, folded sheet hanging along the east-west (x) axis,
+// at distance `base` km north. Returns volume emission at (x,z) km, altitude h km.
+vec3 curtain(vec2 xz, float h, float k, float amp, float base, float footW){
+  float T  = uPhase;
+  float sd = k*31.7;
+  float x  = xz.x;
+  // folds: domain-warp along the curtain, then a large + small meander in z
+  float wx = x + uFold*140.*(fbm1(x*.0021 + sd + T*.015) - .5);
+  float zc = base + 160.*(fbm1(wx*.0011 + sd + T*.004) - .5)
+                  + (20. + 70.*uFold)*(fbm1(wx*.0065 + sd*1.7 + T*.035) - .5);
+  float d  = xz.y - zc;
+  float w  = mix(6., 2.0, uAct);               // sheet half-thickness
+  float we = max(w, footW);                     // widen to sample footprint, keep integral
+  float sheet = exp(-d*d/(we*we)) * (w/we);
+  float halo  = exp(-abs(d)/45.);
+
+  // rays: field-aligned striations drifting along the curtain
+  float s  = wx*.11;
+  float dr = T*(.5 + .25*k);
+  float r  = .55*n1(s*.7 + dr) + .3*n1(s*2.3 - dr*1.4 + sd) + .15*n1(s*5.1 + dr*2.2)*(1. - smoothstep(4., 12., footW));
+  float rc = pow(r, 1. + 2.5*uRays);
+  float rays = mix(1., rc*3.2, uRays);
+
+  // altitude profile: sharp lower border ~100 km, exponential fade upward
+  float hb    = 99. + 10.*n1(wx*.015 + sd + T*.08) - 9.*rc*uRays;
+  float above = h - hb;
+  float edge  = smoothstep(-3., 1.5, above);
+  float Hs    = (24. + 95.*rc*uRays)*(.7 + .6*uAct);
+  float g     = edge*exp(-max(above, 0.)/Hs);
+  float redP  = smoothstep(160., 250., h)*exp(-max(h-250., 0.)/120.)*(.4 + rc);
+  float pinkP = exp(-above*above/12.)*step(-7., above);
+
+  float seg = mix(.35, 1., smoothstep(.25, .7, fbm1(wx*.0016 + sd*2.3 + T*.008)));
+  float pul = 1.;
+  if(uPulse > .01){
+    float pp = n1(wx*.012 + sd);
+    pul = mix(1., .2 + .8*smoothstep(.3,.7,pp)*(.5+.5*sin(T*6. + pp*23.)), uPulse);
+  }
+  float tm = smoothstep(108., 180., h)*uTopMix;
+  vec3 bodyC = mix(uBody, uTop, tm);
+  vec3 c = bodyC*g*(sheet*rays + .03*halo)
+         + uTop*redP*(sheet*rays*.45 + .06*halo)*uRed
+         + uHem*pinkP*sheet*rays*uPink*3.2;
+  return c*(amp*seg*pul);
+}
+
+vec3 aurora(vec3 rd, float jit){
+  // altitude along ray with earth curvature: h(t) = t*rd.y + t^2*(1-rd.y^2)/(2R)
+  float a  = (1. - rd.y*rd.y)/(2.*RE);
+  float b  = rd.y;
+  float tA = 2.*88. /(b + sqrt(b*b + 4.*a*88.));
+  float tB = 2.*340./(b + sqrt(b*b + 4.*a*340.));
+  tB = min(tB, 3200.);
+  if(tB <= tA) return vec3(0);
+  const int N = 48;
+  float dt = (tB - tA)/float(N);
+  float footW = .55*dt*length(rd.xz);
+  vec3 acc = vec3(0);
+  float t = tA + dt*jit;
+  for(int i=0;i<N;i++){
+    vec3 p = rd*t;
+    float h = p.y + a*t*t;
+    vec3 e = vec3(0);
+    if(uAmp.x > .01) e += curtain(p.xz, h, 0., uAmp.x, uBase.x, footW);
+    if(uAmp.y > .01) e += curtain(p.xz, h, 1., uAmp.y, uBase.y, footW);
+    if(uAmp.z > .01) e += curtain(p.xz, h, 2., uAmp.z, uBase.z, footW);
+    acc += e*dt;
+    t += dt;
+  }
+  return acc*.035;
+}
+
+// ---------- sky ----------
+vec3 skyBase(vec3 rd){
+  float y = max(rd.y, 0.);
+  vec3 zen = vec3(.0030, .0052, .0140);
+  vec3 hor = vec3(.0120, .0170, .0300);
+  vec3 c = mix(hor, zen, smoothstep(0., .45, y));
+  c += vec3(.004, .009, .005)*exp(-pow((y-.07)/.06, 2.));   // airglow band
+  c += uAur*.05*(1. - y*.7);                                  // sky lit by aurora
+  return c;
+}
+
+vec3 starLayer(vec3 rd, float S, float dens, float bright, float pixA){
+  vec3 q = rd*S;
+  vec3 c = floor(q);
+  float hh = h31(c);
+  if(hh > dens) return vec3(0);
+  vec3 sp = normalize(c + .15 + .7*h33(c));
+  float d = length(rd - sp);
+  float m = pow(h31(c + 7.1), 7.);
+  float r = pixA*.55;
+  float tw = 1. + .55*sin(uTime*(7. + hh*40.) + hh*300.)*smoothstep(.45, 0., rd.y);
+  float b = bright*(.1 + 2.6*m)*exp(-d*d/(r*r))*tw;
+  vec3 col = mix(vec3(1., .78, .58), vec3(.72, .82, 1.), h31(c + 3.3));
+  return col*b;
+}
+
+vec3 milkyWay(vec3 rd){
+  vec3 nrm = normalize(vec3(.42, .55, -.72));
+  float d = dot(rd, nrm);
+  float band = exp(-d*d/.035);
+  vec2 q = vec2(atan(rd.x, rd.z)*3., d*9.);
+  float cl = fbm2(q*2. + 4.);
+  float lane = smoothstep(.0, .06, abs(d + .03*(fbm2(q*3.)-.5)) );
+  return vec3(.020, .019, .024)*band*cl*cl*(.4 + .6*lane);
+}
+
+vec3 meteor(vec3 rd, float pixA){
+  if(uMeteor.w <= 0.) return vec3(0);
+  vec2 p  = vec2(atan(rd.x, rd.z), asin(rd.y));
+  float pr = uMeteor.z;
+  vec2 hd = uMeteor.xy + uMeteorDir*pr;
+  vec2 tl = hd - uMeteorDir*min(pr, .35)*.6;
+  vec2 ab = hd - tl, ap = p - tl;
+  float u = clamp(dot(ap, ab)/max(dot(ab, ab), 1e-6), 0., 1.);
+  float d = length(ap - ab*u);
+  float w = pixA*.8;
+  float fade = sin(pr*PI);
+  return vec3(.85, .95, 1.)*exp(-d*d/(w*w))*u*u*fade*uMeteor.w*2.5;
+}
+
+vec3 skyCol(vec3 rd, float pixA, float jit){
+  float y = max(rd.y, 0.);
+  float X = 1./(y + .035);                // rough airmass
+  vec3 c = skyBase(rd);
+  vec3 st = starLayer(rd, 90., .03, 1.0, pixA) + starLayer(rd, 200., .010, .4, pixA)
+          + starLayer(rd, 420., .010, .2, pixA);
+  c += st*exp(-.12*X);
+  c += milkyWay(rd)*exp(-.1*X);
+  c += aurora(rd, jit)*exp(-.085*X);
+  c += meteor(rd, pixA);
+  return c;
+}
+
+// ---------- horizon: mountains + spruce line ----------
+float mountainH(float az){
+  vec2 cs = vec2(cos(az), sin(az));
+  float m = fbm2(cs*1.7 + 11.);
+  float r = 1. - abs(2.*n2(cs*8. + 3.) - 1.);
+  float mask = smoothstep(.40, .78, m);
+  return .002 + mask*(.055*m + .02*r*r);
+}
+
+vec3 mountainCol(float az, float el, float mh, vec3 rd){
+  float rock = smoothstep(.5, .66, n2(vec2(az*70., el*160.)) + .25*n2(vec2(az*300., el*500.)));
+  float depth = clamp((mh - el)/max(mh, 1e-4), 0., 1.);
+  vec3 amb = SKYAMB + uAur*.35;
+  vec3 snow = amb*(.55 + .25*(1. - depth));
+  vec3 c = mix(snow, amb*.08, rock*.75);
+  return mix(c, skyBase(rd)*1.05, .5);       // atmospheric haze at distance
+}
+
+// returns coverage of tree line (0 sky .. 1 tree)
+float treeCov(float az, float el, float pixA, out float snowy){
+  const float CELLS = 140.;
+  float base = .0012 + .0018*n1(az*28.);
+  float cov = smoothstep(-pixA, pixA, base - el);
+  snowy = 0.;
+  float u = az*CELLS, cu = floor(u);
+  for(int i=-1;i<=1;i++){
+    float c = cu + float(i);
+    float present = step(.22, h11(c*.731))*smoothstep(.25, .5, n1(c*.045 + 2.));
+    if(present < .5) continue;
+    float Ht = (.007 + .022*h11(c*1.91))*(.55 + .45*n1(c*.021));
+    float top = base + Ht;
+    float s = (top - el)/Ht;                   // 0 at tip .. 1 at base
+    if(s < -.05 || s > 1.2) continue;
+    float cx = (c + .5 + (h11(c*3.7) - .5)*.8)/CELLS;
+    float dx = abs(az - cx);
+    float ss = clamp(s, 0., 1.);
+    float tier = fract(ss*7. + h11(c)*5.);
+    float hw = Ht*.25*ss*(.62 + .38*tier) + pixA*.2;
+    float tc = smoothstep(-pixA, pixA, hw - dx)*step(0., s);
+    if(tc > cov){ cov = tc; snowy = step(.8, tier)*ss; }
+  }
+  return cov;
+}
+
+vec3 sceneAbove(vec3 rd, float pixA, float jit){
+  float el = asin(clamp(rd.y, -1., 1.));
+  float az = atan(rd.x, rd.z);
+  float snowy;
+  float covT = treeCov(az, el, pixA, snowy);
+  vec3 col = vec3(0);
+  if(covT < .999){
+    float mh = mountainH(az);
+    float covM = smoothstep(-pixA, pixA, mh - el);
+    vec3 sky = covM < .999 ? skyCol(rd, pixA, jit) : vec3(0);
+    if(covM > 0.) sky = mix(sky, mountainCol(az, el, mh, rd), covM);
+    col = sky;
+  }
+  vec3 amb = SKYAMB + uAur*.35;
+  vec3 tree = vec3(.0015, .0022, .003) + amb*(.03 + .18*snowy);
+  return mix(col, tree, covT);
+}
+
+// ---------- frozen lake ----------
+vec3 ground(vec3 ro, vec3 rd, float pixA, float jit){
+  float D = ro.y/(-rd.y);
+  D = min(D, 1400.);
+  vec2 p = ro.xz + rd.xz*D;
+  float fp  = D*pixA;                       // across-view footprint (m)
+  float fpL = D*D*pixA/ro.y;                // along-view footprint (m)
+  float far = smoothstep(2., 30., fpL);
+  vec3 amb = SKYAMB + uAur*.35;
+
+  // wind-blown snow drifts on dark ice
+  vec2 q = vec2(p.x*.09, p.y*.24);
+  float n = fbm2(q + vec2(3.1, 7.7)) + .1*(n2(p*.7) - .5)*(1. - far);
+  float aa = .015 + fpL*.004;
+  float snow = smoothstep(.66 - aa, .66 + aa, n);
+  snow = mix(snow, .12, far);
+
+  // ice surface: gentle undulation + fine scratches -> streaked reflections
+  // slow swell along the view axis stretches reflections into vertical streaks
+  float sw = n2(vec2(p.x*.12, p.y*.9 - uTime*.35)) - .5;
+  float sw2 = n2(vec2(p.x*.5, p.y*2.6 + uTime*.6) + 7.) - .5;
+  vec2 g = vec2(sw2*.004, sw*.03 + sw2*.012);
+  g *= 1. - far*.8;
+  vec3 N = normalize(vec3(g.x, 1., g.y));
+  vec3 r = reflect(rd, N);
+  r.y = max(r.y, .0015);
+  float cs = clamp(dot(-rd, N), 0., 1.);
+  float F = .3 + .7*pow(1. - cs, 5.);     // calm, wet surface: strong mirror
+  vec3 refl = sceneAbove(normalize(r), pixA*1.2, jit);
+
+  vec3 ice = vec3(.0008, .0016, .003) + amb*.03 + refl*F*.92;
+  // trapped bubbles
+  float bub = step(.985, h21(floor(p*18.)))*(1. - far)*(1. - smoothstep(4., 14., D));
+  ice += amb*bub*.6;
+  // cracks
+  float cn = fbm2(p*.09 + 4.);
+  float cw = abs(cn - .5);
+  float crack = (1. - smoothstep(0., .006 + fp*.03, cw))*(1. - far);
+  ice = mix(ice, amb*.9 + refl*.08, crack*.7);
+
+  // snow, lit by sky + aurora, with view-dependent glints
+  vec3 sn = amb*(1.3 + .4*n2(p*2.5));
+  if(D < 12.){
+    float gh = h21(floor(p*45.));
+    if(gh > .993){
+      float tw = pow(max(0., sin(gh*517. + uWalk*22. + p.x*3.)), 18.);
+      sn += vec3(.85, .92, 1.)*tw*(1. - smoothstep(5., 12., D))*.5;
+    }
+  }
+  return mix(ice, sn, snow);
+}
+
+// ---------- output ----------
+vec3 aces(vec3 x){ return clamp((x*(2.51*x + .03))/(x*(2.43*x + .59) + .14), 0., 1.); }
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - .5*uRes)/uRes.y;
+  float th = tan(uFov*.5);
+  float yaw = uLook.x, pitch = uLook.y;
+  vec3 fw = vec3(sin(yaw)*cos(pitch), sin(pitch), cos(yaw)*cos(pitch));
+  vec3 rt = normalize(vec3(fw.z, 0., -fw.x));
+  vec3 up = cross(fw, rt);
+  vec3 rd = normalize(fw + (uv.x*rt + uv.y*up)*2.*th);
+  float pixA = 2.*th/uRes.y;
+
+  float jit = h21(gl_FragCoord.xy*1.37 + fract(uTime*.917)*517.);
+
+  vec3 ro = vec3(0., 1.7, uWalk);
+  vec3 col;
+  if(rd.y > 0.){
+    col = sceneAbove(rd, pixA, jit);
+  } else {
+    vec3 shore = vec3(.0015, .0022, .003) + (SKYAMB + uAur*.35)*.1;
+    float el = asin(rd.y);
+    float sc = smoothstep(-.0016 - pixA, -.0016 + pixA, el);   // far shoreline
+    col = sc < .999 ? ground(ro, rd, pixA, jit) : vec3(0);
+    col = mix(col, shore, sc);
+  }
+
+  col *= uExposure;
+  col = aces(col);
+  col = pow(col, vec3(1./2.2));
+  vec2 v = gl_FragCoord.xy/uRes - .5;
+  col *= 1. - .35*dot(v, v)*1.6;
+  col += (h21(gl_FragCoord.xy + fract(uTime)*311.) - .5)*(1.6/255.);   // grain / dither
+  fragColor = vec4(col, 1.);
+}
+</script>
+
+<script>
+(() => {
+  // ---------------------------------------------------------------
+  //  Layout: portrait 9:16 frame = aurora scene / status bar / code
+  // ---------------------------------------------------------------
+  const params = new URLSearchParams(location.search);
+  const RECORD = params.has('record');
+  const FPS = 30;
+
+  const W = 1080, H = 1920;                 // logical frame
+  const SCENE_H = 1290, BAR_H = 54;
+  const CODE_Y = SCENE_H + BAR_H, CODE_H = H - CODE_Y;
+
+  const out = document.getElementById('out');
+  const ctx = out.getContext('2d');
+
+  // WebGL scene renders off-screen, then gets composited into the frame
+  const glc = document.createElement('canvas');
+  const gl = glc.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true,
+                                        powerPreference: 'high-performance' });
+  if (!gl) { document.body.innerHTML = '<div class="err">This needs WebGL2.</div>'; return; }
+
+  const vsSrc = `#version 300 es
+  void main(){ vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position = vec4(p*2.-1., 0., 1.); }`;
+  const fsSrc = document.getElementById('fs').textContent;
+
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  gl.bindVertexArray(gl.createVertexArray());
+
+  const U = {};
+  for (const n of ['uRes','uTime','uPhase','uWalk','uExposure','uFov','uAct','uRays','uFold','uPink','uRed',
+                   'uPulse','uAmp','uBase','uAur','uLook','uMeteor','uMeteorDir','uBody','uTop','uHem','uTopMix'])
+    U[n] = gl.getUniformLocation(prog, n);
+
+  // ---------------------------------------------------------------
+  //  Substorm timeline: activity + colour (seconds within 60 s loop)
+  // ---------------------------------------------------------------
+  const CYCLE = 60;
+  const TEAL = [.10,1,.60], CYAN = [.08,1,.80];
+  const K = [
+    { t: 0,  act:.30, rays:.20, fold:.25, pink:0,   red:.15, pulse:0,  speed:.40, a:[.60,.10,.00], b:[380,700,240], body:TEAL, top:[.45,.30,1],  hem:[.40,1,.80], topMix:.55, label:'quiet arc',           code:'vec3 aurora(' },
+    { t: 9,  act:.45, rays:.45, fold:.40, pink:.10, red:.45, pulse:0,  speed:.65, a:[.80,.35,.05], b:[360,680,220], body:TEAL, top:[1,.12,.28],  hem:[.60,1,.80], topMix:.85, label:'growth · crimson tops', code:'// rays:' },
+    { t: 17, act:1.0, rays:1.0, fold:1.0, pink:1.0, red:.70, pulse:0,  speed:1.9, a:[1.4,.90,.90], b:[300,620,160], body:TEAL, top:[1,.15,.55],  hem:[1,.55,.95], topMix:1.0, label:'substorm · pink surge', code:'// altitude profile' },
+    { t: 27, act:.90, rays:.90, fold:.90, pink:.70, red:.55, pulse:0,  speed:1.4, a:[1.2,.80,.70], b:[290,600,150], body:TEAL, top:[.60,.20,1],  hem:[.85,.60,1], topMix:1.0, label:'substorm · violet',     code:'// folds:' },
+    { t: 38, act:.55, rays:.45, fold:.50, pink:.10, red:.35, pulse:1,  speed:.55, a:[.80,.50,.20], b:[320,640,190], body:CYAN, top:[.30,.45,1],  hem:[.40,1,.95], topMix:.9,  label:'recovery · pulsating',  code:'float seg' },
+    { t: 50, act:.25, rays:.15, fold:.20, pink:0,   red:.12, pulse:.5, speed:.35, a:[.45,.05,.00], b:[380,700,240], body:TEAL, top:[.50,.30,1],  hem:[.40,1,.80], topMix:.5,  label:'fading · lake',          code:'vec3 ground(' },
+  ];
+  K.push({ ...K[0], t: CYCLE });
+  const ease = x => x * x * (3 - 2 * x);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerp3 = (A, B, f) => A.map((v, j) => lerp(v, B[j], f));
+  function sample(ct) {
+    let i = 0; while (i < K.length - 2 && ct >= K[i + 1].t) i++;
+    const A = K[i], B = K[i + 1], f = ease((ct - A.t) / (B.t - A.t));
+    const o = { label: A.label, idx: i, local: ct - A.t };
+    for (const k of ['act','rays','fold','pink','red','pulse','speed','topMix']) o[k] = lerp(A[k], B[k], f);
+    for (const k of ['a','b','body','top','hem']) o[k] = lerp3(A[k], B[k], f);
+    return o;
+  }
+
+  // seeded RNG so recordings are reproducible
+  let seed = 1337;
+  const rnd = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+
+  // ---------------------------------------------------------------
+  //  Code panel: the shader's own source, syntax-highlighted
+  // ---------------------------------------------------------------
+  const SRC = fsSrc.replace(/^\s*\n/, '').split('\n');
+  const findLine = s => Math.max(0, SRC.findIndex(l => l.includes(s)));
+  K.forEach(k => k.line = findLine(k.code));
+  const KW = /^(float|vec2|vec3|vec4|mat2|int|void|const|uniform|return|if|for|out|in|precision|highp|continue|bool|true|false)$/;
+  const TOK = /(\/\/.*$)|(#\w+.*$)|(\d*\.\d+(?:e[-+]?\d+)?|\d+\.?)|([A-Za-z_]\w*)|(\s+)|(.)/g;
+  const COL = { com: '#4f6b78', pre: '#c792ea', num: '#f2c27b', kw: '#5fd7c3', fn: '#9ecbff', id: '#c9d6e3',
+                uni: '#e8a3ff', op: '#7f93a6' };
+  const lineCache = new Map();
+  function tokens(line) {
+    if (lineCache.has(line)) return lineCache.get(line);
+    const out = []; let m; TOK.lastIndex = 0;
+    while ((m = TOK.exec(line))) {
+      if (m[1]) out.push([m[1], COL.com]);
+      else if (m[2]) out.push([m[2], COL.pre]);
+      else if (m[3]) out.push([m[3], COL.num]);
+      else if (m[4]) {
+        const w = m[4], next = line[TOK.lastIndex];
+        out.push([w, KW.test(w) ? COL.kw : /^u[A-Z]/.test(w) ? COL.uni : next === '(' ? COL.fn : COL.id]);
+      }
+      else if (m[5]) out.push([m[5], null]);
+      else out.push([m[6], COL.op]);
+      if (m[0] === '') TOK.lastIndex++;
+    }
+    lineCache.set(line, out); return out;
+  }
+
+  const MONO = '"SF Mono", Menlo, Consolas, monospace';
+  const FS = 21, LH = 31;
+  let scroll = 0;                           // smoothed top line (float)
+
+  function drawCode(s, dt) {
+    const k = K[s.idx];
+    // the "cursor" walks down through this phase's section of the source
+    const span = (K[s.idx + 1].t - k.t);
+    const cursor = Math.min(SRC.length - 1, k.line + Math.floor(s.local / span * 26));
+    const target = Math.max(0, cursor - 6);
+    scroll += (target - scroll) * Math.min(1, Math.max(0, dt) * 4);
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, CODE_Y, W, CODE_H); ctx.clip();
+    ctx.fillStyle = '#070b14'; ctx.fillRect(0, CODE_Y, W, CODE_H);
+    ctx.font = `${FS}px ${MONO}`; ctx.textBaseline = 'middle';
+    const cw = ctx.measureText('M').width;
+    const gutter = 78, top = CODE_Y + 14;
+    const first = Math.floor(scroll), off = (scroll - first) * LH;
+    const rows = Math.ceil(CODE_H / LH) + 1;
+    for (let r = 0; r < rows; r++) {
+      const i = first + r; if (i < 0) continue; if (i >= SRC.length) break;
+      const y = top + r * LH - off + LH / 2;
+      if (i === cursor) {
+        ctx.fillStyle = '#12304a88'; ctx.fillRect(0, y - LH / 2, W, LH);
+        ctx.fillStyle = '#7dffc4'; ctx.fillRect(0, y - LH / 2, 3, LH);
+      }
+      ctx.fillStyle = i === cursor ? '#9fb8c8' : '#33465a';
+      ctx.textAlign = 'right'; ctx.fillText(String(i + 1), gutter - 22, y);
+      ctx.textAlign = 'left';
+      let x = gutter;
+      for (const [t, c] of tokens(SRC[i])) {
+        if (c) { ctx.fillStyle = c; ctx.fillText(t, x, y); }
+        x += t.length * cw;
+        if (x > W) break;
+      }
+    }
+    // fade top/bottom like an editor viewport
+    const gtop = ctx.createLinearGradient(0, CODE_Y, 0, CODE_Y + 60);
+    gtop.addColorStop(0, '#070b14'); gtop.addColorStop(1, '#070b1400');
+    ctx.fillStyle = gtop; ctx.fillRect(0, CODE_Y, W, 60);
+    const gbot = ctx.createLinearGradient(0, H - 90, 0, H);
+    gbot.addColorStop(0, '#070b1400'); gbot.addColorStop(1, '#070b14');
+    ctx.fillStyle = gbot; ctx.fillRect(0, H - 90, W, 90);
+    ctx.restore();
+  }
+
+  function drawBar(fps) {
+    ctx.fillStyle = '#0b1220'; ctx.fillRect(0, SCENE_H, W, BAR_H);
+    ctx.fillStyle = '#1c2a3d'; ctx.fillRect(0, SCENE_H, W, 1);
+    ctx.font = `22px ${MONO}`; ctx.textBaseline = 'middle';
+    const y = SCENE_H + BAR_H / 2;
+    ctx.fillStyle = '#d6e4f0'; ctx.textAlign = 'left'; ctx.fillText('aurora.glsl', 26, y);
+    ctx.textAlign = 'right';
+    const txt = `running · ${fps} fps`;
+    ctx.fillStyle = '#9fb4c8'; ctx.fillText(txt, W - 26, y);
+    const tw = ctx.measureText(txt).width;
+    ctx.fillStyle = '#7dffc4'; ctx.beginPath(); ctx.arc(W - 26 - tw - 18, y, 6, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function drawHud(s) {
+    ctx.save();
+    ctx.font = `22px ${MONO}`; ctx.textBaseline = 'middle';
+    ctx.shadowColor = '#000'; ctx.shadowBlur = 8;
+    // top-right timer
+    ctx.textAlign = 'right'; ctx.fillStyle = '#d8f5ea';
+    const tt = 't ' + time.toFixed(2).padStart(5, '0') + 's';
+    ctx.fillText(tt, W - 30, 40);
+    const tw = ctx.measureText(tt).width;
+    ctx.fillStyle = '#7dffc4'; ctx.beginPath(); ctx.arc(W - 30 - tw - 16, 40, 6, 0, Math.PI * 2); ctx.fill();
+    // bottom-left stats
+    ctx.textAlign = 'left';
+    const y0 = SCENE_H - 118;
+    ctx.fillStyle = '#e8fff6'; ctx.fillText(s.label, 30, y0);
+    ctx.fillStyle = '#b9d0cc';
+    const pct = Math.round(Math.min(1, s.act) * 100);
+    ctx.fillText(`aurora ${String(pct).padStart(3)}%    kp ${Math.round(1 + s.act * 7)}    557.7 nm`, 30, y0 + 36);
+    ctx.fillText(`loop ${String(Math.floor(cycleT)).padStart(2, '0')}/${CYCLE}s    walked ${walk.toFixed(1)} m`, 30, y0 + 70);
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------
+  //  State + one simulation/render step
+  // ---------------------------------------------------------------
+  let cycleT = 0, phase = 0, walk = 0, time = 0;
+  const yaw = 0, pitch = .105, fov = 76 * Math.PI / 180;
+  let meteor = null, nextMeteor = 5 + rnd() * 6;
+  let scale = RECORD ? 1 : Math.min(window.devicePixelRatio || 1, 1) * .8;
+  let ema = 16, lastAdjust = 0, shownFps = FPS;
+
+  function sizeGL() {
+    const w = Math.round(W * scale), h = Math.round(SCENE_H * scale);
+    if (glc.width !== w || glc.height !== h) { glc.width = w; glc.height = h; }
+  }
+  out.width = W; out.height = H; sizeGL();
+
+  function step(dt) {
+    time += dt; cycleT = (cycleT + dt) % CYCLE;
+    const s = sample(cycleT);
+    phase += dt * s.speed;
+    walk += dt * .35;
+
+    nextMeteor -= dt;
+    if (!meteor && nextMeteor <= 0) {
+      const ang = -Math.PI * (.15 + rnd() * .7);
+      meteor = { az: (rnd() - .5) * .9, el: .5 + rnd() * .35, dx: Math.cos(ang) * .45, dy: Math.sin(ang) * .3,
+                 p: 0, b: .5 + rnd() * .8, dur: .5 + rnd() * .5 };
+    }
+    if (meteor) { meteor.p += dt / meteor.dur; if (meteor.p >= 1) { meteor = null; nextMeteor = 7 + rnd() * 14; } }
+    return s;
+  }
+
+  function render(s, dt) {
+    const g = s.act * (s.a[0] + s.a[1] * .6 + s.a[2] * 1.2);
+    const aur = s.body.map((c, j) => c * g * .012 + s.hem[j] * s.pink * s.act * .002 + s.top[j] * s.red * s.act * .002);
+
+    gl.viewport(0, 0, glc.width, glc.height);
+    gl.uniform2f(U.uRes, glc.width, glc.height);
+    gl.uniform1f(U.uTime, time);
+    gl.uniform1f(U.uPhase, phase);
+    gl.uniform1f(U.uWalk, walk);
+    gl.uniform1f(U.uExposure, 1.9);
+    gl.uniform1f(U.uFov, fov);
+    gl.uniform1f(U.uAct, s.act); gl.uniform1f(U.uRays, s.rays); gl.uniform1f(U.uFold, s.fold);
+    gl.uniform1f(U.uPink, s.pink); gl.uniform1f(U.uRed, s.red); gl.uniform1f(U.uPulse, s.pulse);
+    gl.uniform3fv(U.uAmp, s.a); gl.uniform3fv(U.uBase, s.b); gl.uniform3fv(U.uAur, aur);
+    gl.uniform2f(U.uLook, yaw, pitch);
+    gl.uniform3fv(U.uBody, s.body); gl.uniform3fv(U.uTop, s.top); gl.uniform3fv(U.uHem, s.hem);
+    gl.uniform1f(U.uTopMix, s.topMix);
+    if (meteor) { gl.uniform4f(U.uMeteor, meteor.az, meteor.el, meteor.p, meteor.b); gl.uniform2f(U.uMeteorDir, meteor.dx, meteor.dy); }
+    else gl.uniform4f(U.uMeteor, 0, 0, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(glc, 0, 0, W, SCENE_H);
+    drawHud(s);
+    drawBar(RECORD ? FPS : shownFps);
+    drawCode(s, dt);
+  }
+
+  // ---------------------------------------------------------------
+  //  Live playback
+  // ---------------------------------------------------------------
+  if (!RECORD) {
+    let prev = performance.now();
+    const frame = now => {
+      const dt = Math.max(0, Math.min(.1, (now - prev) / 1000)); prev = now;
+      ema = ema * .93 + dt * 1000 * .07;
+      if (now - lastAdjust > 1000) {
+        lastAdjust = now; shownFps = Math.min(60, Math.round(1000 / ema));
+        if (ema > 24 && scale > .4) { scale = Math.max(.4, scale * .85); sizeGL(); }
+        else if (ema < 14 && scale < 1) { scale = Math.min(1, scale * 1.1); sizeGL(); }
+      }
+      render(step(dt), dt);
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  // ---------------------------------------------------------------
+  //  Offline recording: fixed 1/30 s steps, frames POSTed to /frame
+  // ---------------------------------------------------------------
+  window.__rec = { done: 0, total: 0, running: false, error: null };
+  window.__record = async (seconds = CYCLE, quality = .93) => {
+    const R = window.__rec; R.total = Math.round(seconds * FPS); R.done = 0; R.running = true;
+    try {
+      for (let f = 0; f < R.total; f++) {
+        const dt = 1 / FPS;
+        render(step(dt), dt);
+        const blob = await new Promise(r => out.toBlob(r, 'image/jpeg', quality));
+        const res = await fetch('/frame/' + String(f).padStart(5, '0'), { method: 'POST', body: blob });
+        if (!res.ok) throw new Error('upload failed ' + res.status);
+        R.done = f + 1;
+      }
+    } catch (e) { R.error = String(e); }
+    R.running = false;
+    return R;
+  };
+  if (RECORD) render(sample(0), 0);
+})();
+</script>
+</body>
+</html>
